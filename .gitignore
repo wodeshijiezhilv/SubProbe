@@ -1,0 +1,22 @@
+# Local config (contains real subscription URLs - never commit)
+config.json
+config.local.json
+.env
+
+# Runtime data / caches / logs
+data/
+*.db
+*.log
+
+# Build outputs
+build/
+dist/
+*.zip
+*.exe
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
