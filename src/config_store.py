@@ -294,6 +294,12 @@ def default_config(app_dir: Path) -> Dict[str, Any]:
             "include_ai_tags": True,
             "include_speed": True,
         },
+        "update": {
+            "github_repo": "wodeshijiezhilv/SubProbe",
+            "auto_check": True,
+            "skipped_version": "",
+            "last_check_ts": 0,
+        },
     }
 
 

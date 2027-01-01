@@ -9,9 +9,11 @@ from typing import Optional
 
 from aiohttp import web
 
+from . import __version__ as APP_VERSION
 from .config_store import ConfigStore
 from .parsers import export_base64_sub, export_clash_yaml, export_plain_sub
 from .pipeline import ScanEngine
+from .updater import DEFAULT_GITHUB_REPO, UpdateManager, normalize_repo_slug
 
 
 DASHBOARD_HTML = r"""<!DOCTYPE html>
@@ -37,9 +39,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .b-D { background: #7f1d1d; color: #fca5a5; }
   .b-U { background: #334155; color: #cbd5e1; }
   .container { max-width: 1440px; margin: 18px auto; padding: 0 20px 40px; }
-  .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 14px; align-items: center; flex-wrap: wrap; position: sticky; top: 0; z-index: 20; background: var(--bg); padding: 8px 0; border-bottom: 1px solid rgba(51, 65, 85, 0.5); }
   .tab { padding: 8px 16px; border-radius: 8px; background: var(--card); border: 1px solid var(--border); color: var(--text); cursor: pointer; font-size: 14px; }
   .tab.active { background: #0284c7; border-color: #38bdf8; font-weight: 600; }
+  .modal-mask { position: fixed; inset: 0; background: rgba(2, 6, 23, 0.72); display: flex; align-items: center; justify-content: center; z-index: 100; padding: 16px; }
+  .modal-box { background: var(--card); border: 1px solid var(--border); border-radius: 12px; width: 100%; max-width: 600px; padding: 18px 20px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55); }
+  .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  .modal-head h2 { margin: 0; font-size: 16px; }
+  .upd-headline { font-weight: 700; font-size: 14px; margin: 10px 0 4px; color: #38bdf8; }
+  .upd-headline.has-new { color: #4ade80; }
+  .upd-headline.is-err { color: #f87171; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   button { padding: 8px 14px; border-radius: 7px; border: 1px solid var(--border); background: #2563eb; color: #fff; cursor: pointer; font-size: 13px; font-weight: 600; }
@@ -69,13 +78,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <h1>⚡ SubProbe · 节点纯净度 & AI解锁清洗中心</h1>
+  <h1>⚡ SubProbe · 节点纯净度 & AI解锁清洗中心 <span id="verBadge" class="badge b-U" style="vertical-align:middle; margin-left:6px; font-weight:500;">v__APP_VERSION__</span></h1>
   <div class="row">
     <span id="coreBadge" class="badge b-B">核心: 检测中</span>
     <span id="statusBadge" class="badge b-U">空闲</span>
     <button id="btnScanFull" onclick="startScan(false)">▶ 开始全量扫描</button>
     <button id="btnScanFast" class="secondary" onclick="startScan(true)">⚡ 快速扫描(跳过测速)</button>
     <button id="btnStop" class="danger hidden" onclick="stopScan()">■ 停止</button>
+    <button id="btnCheckUpdate" class="secondary" onclick="openUpdateModal()">🔄 检查更新</button>
   </div>
 </header>
 
@@ -83,6 +93,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <div class="tabs">
     <div class="tab active" onclick="switchTab('nodes', this)">节点矩阵 & 订阅</div>
     <div class="tab" onclick="switchTab('config', this)">订阅源 & 自定义站点配置</div>
+    <div id="configTopActions" class="row hidden" style="margin-left:10px;">
+      <button id="btnSaveConfig" onclick="saveConfig()">💾 保存配置</button>
+      <span id="saveMsg" class="muted"></span>
+    </div>
   </div>
 
   <!-- TAB 1 -->
@@ -205,9 +219,41 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <label style="flex:1;">sing-box.exe 路径: <input id="cfgSbPath" style="width:80%;" /></label>
         <label style="flex:1;">xray.exe 路径: <input id="cfgXrPath" style="width:80%;" /></label>
       </div>
-      <div class="row" style="margin-top:14px;">
-        <button onclick="saveConfig()">💾 保存配置</button>
-        <span id="saveMsg" class="muted"></span>
+      <div class="row" style="margin-top:10px;">
+        <label>GitHub 更新仓库: <input id="cfgGithubRepo" placeholder="wodeshijiezhilv/SubProbe" style="width:240px;" /></label>
+        <label class="muted"><input id="cfgAutoCheckUpdate" type="checkbox" /> 启动时静默检查更新（每 24 小时一次）</label>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- GitHub Update Modal -->
+<div id="updateModal" class="modal-mask hidden" onclick="if(event.target===this) closeUpdateModal()">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h2>🔄 检查更新 — SubProbe</h2>
+      <button class="secondary" style="padding:4px 10px;" onclick="closeUpdateModal()">✕</button>
+    </div>
+    <div class="row" style="margin-bottom:8px;">
+      <label class="muted" style="white-space:nowrap;">GitHub 仓库:</label>
+      <input id="updRepoInput" placeholder="owner/repo（例如：wodeshijiezhilv/SubProbe）" style="flex:1;" />
+      <button id="btnUpdCheckNow" onclick="triggerUpdateCheck()">立即检查</button>
+    </div>
+    <div class="row" style="margin-bottom:6px;">
+      <label class="muted"><input type="checkbox" id="updAutoChk" onchange="saveUpdatePrefs()" /> 启动时后台静默检查更新（每 24 小时最多一次）</label>
+    </div>
+    <div id="updHeadline" class="upd-headline">当前版本：v__APP_VERSION__</div>
+    <div id="updHint" class="muted" style="margin-bottom:8px;">安全机制：强制校验 SHA256SUMS.txt / manifest.json，升级前自动备份 config.json 与 data/。</div>
+    <div id="updMeta" class="muted" style="margin-bottom:8px;"></div>
+    <div id="updNotes" class="logbox" style="height:170px; margin-bottom:10px;">点击「立即检查」从 GitHub Releases 获取最新版本信息...</div>
+    <div id="updProgressWrap" class="progress hidden"><div id="updProgressBar"></div></div>
+    <div id="updStatusMsg" class="muted" style="min-height:18px; margin-bottom:12px;"></div>
+    <div class="row" style="justify-content:space-between;">
+      <button class="secondary" onclick="openReleasePage()">🌐 打开发行页</button>
+      <div class="row">
+        <button id="btnUpdSkip" class="secondary" onclick="skipUpdateVersion()" disabled>跳过此版本</button>
+        <button id="btnUpdApply" class="success" onclick="applyUpdateNow()" disabled>⬇ 立即升级</button>
+        <button class="secondary" onclick="closeUpdateModal()">关闭</button>
       </div>
     </div>
   </div>
@@ -218,6 +264,8 @@ let gResults = [];
 let gFilteredRows = [];
 let gConfig = null;
 let gSelectedIds = new Set();
+let gUpdateStatus = null;
+let gUpdatePollTimer = null;
 const PURITY_ORD = {S:5, A:4, B:3, C:2, D:1, U:0};
 
 function switchTab(name, el) {
@@ -225,6 +273,7 @@ function switchTab(name, el) {
   el.classList.add('active');
   document.getElementById('tab-nodes').classList.toggle('hidden', name !== 'nodes');
   document.getElementById('tab-config').classList.toggle('hidden', name !== 'config');
+  document.getElementById('configTopActions').classList.toggle('hidden', name !== 'config');
 }
 
 async function fetchStatus() {
@@ -507,6 +556,9 @@ function renderConfigEditors() {
   document.getElementById('cfgSpConc').value = gConfig.scan.speedtest_concurrency || 2;
   document.getElementById('cfgSpMax').value = gConfig.scan.speedtest_max_nodes ?? 40;
   document.getElementById('cfgFetchProxy').value = gConfig.fetch_proxy || '';
+  const upd = gConfig.update || {};
+  document.getElementById('cfgGithubRepo').value = upd.github_repo || 'wodeshijiezhilv/SubProbe';
+  document.getElementById('cfgAutoCheckUpdate').checked = upd.auto_check !== false;
 }
 
 function addSubRow() {
@@ -531,31 +583,254 @@ async function saveConfig() {
   gConfig.scan.speedtest_concurrency = parseInt(document.getElementById('cfgSpConc').value) || 2;
   gConfig.scan.speedtest_max_nodes = parseInt(document.getElementById('cfgSpMax').value) || 0;
   gConfig.fetch_proxy = document.getElementById('cfgFetchProxy').value.trim();
+  gConfig.update = gConfig.update || {};
+  gConfig.update.github_repo = document.getElementById('cfgGithubRepo').value.trim() || 'wodeshijiezhilv/SubProbe';
+  gConfig.update.auto_check = document.getElementById('cfgAutoCheckUpdate').checked;
 
   const r = await fetch('/api/config', {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(gConfig)
   });
   document.getElementById('saveMsg').textContent = r.ok ? '✅ 配置已保存' : '❌ 保存失败';
   await loadConfig();
+  fetchUpdateStatus();
   setTimeout(() => document.getElementById('saveMsg').textContent = '', 2500);
 }
+
+async function fetchUpdateStatus() {
+  try {
+    const r = await fetch('/api/update/status');
+    gUpdateStatus = await r.json();
+    renderUpdateUi(gUpdateStatus);
+  } catch (e) {}
+}
+
+function renderUpdateUi(st) {
+  if (!st) return;
+  const verBadge = document.getElementById('verBadge');
+  if (verBadge && st.current_version) verBadge.textContent = 'v' + st.current_version;
+
+  const btnHdr = document.getElementById('btnCheckUpdate');
+  if (btnHdr) {
+    if (st.notify_update && st.result) {
+      btnHdr.className = 'success';
+      btnHdr.textContent = `🆕 新版本 v${st.result.latest_version}`;
+    } else {
+      btnHdr.className = 'secondary';
+      btnHdr.textContent = '🔄 检查更新';
+    }
+  }
+
+  const repoInput = document.getElementById('updRepoInput');
+  if (repoInput && document.activeElement !== repoInput && !repoInput.dataset.dirty) {
+    repoInput.value = st.github_repo || '';
+  }
+  const autoChk = document.getElementById('updAutoChk');
+  if (autoChk) autoChk.checked = st.auto_check !== false;
+
+  const head = document.getElementById('updHeadline');
+  const hint = document.getElementById('updHint');
+  const meta = document.getElementById('updMeta');
+  const notes = document.getElementById('updNotes');
+  const msg = document.getElementById('updStatusMsg');
+  const pWrap = document.getElementById('updProgressWrap');
+  const pBar = document.getElementById('updProgressBar');
+  const btnCheck = document.getElementById('btnUpdCheckNow');
+  const btnSkip = document.getElementById('btnUpdSkip');
+  const btnApply = document.getElementById('btnUpdApply');
+
+  const busy = !!(st.checking || st.applying);
+  if (btnCheck) btnCheck.disabled = busy;
+  if (repoInput) repoInput.disabled = busy;
+  if (btnApply) btnApply.textContent = st.is_frozen ? '⬇ 立即升级' : '⬇ 下载并校验';
+
+  const res = st.result;
+  if (st.checking) {
+    head.className = 'upd-headline';
+    head.textContent = `当前版本：v${st.current_version}（正在检查...）`;
+  } else if (st.error && !res) {
+    head.className = 'upd-headline is-err';
+    head.textContent = `当前版本：v${st.current_version}（检查失败）`;
+  } else if (res) {
+    notes.textContent = res.release_notes || '该版本未附带更新说明。';
+    const mb = res.zip_size > 0 ? (res.zip_size / (1024 * 1024)).toFixed(1) + ' MB' : '未知';
+    const shaTxt = res.checksum_url ? `含 ${res.checksum_name}` : '⚠ 缺少 SHA256SUMS/manifest.json';
+    meta.textContent = `通道：${res.used_source || 'GitHub'}  |  包大小：${mb}  |  校验：${shaTxt}`;
+    if (res.has_update) {
+      head.className = 'upd-headline has-new';
+      head.textContent = `发现新版本：${res.release_name}（v${res.current_version} → v${res.latest_version}）`;
+      if (!st.is_frozen) {
+        hint.textContent = '当前为源码运行模式：点击「下载并校验」将保存并校验安装包至 dist/，或使用 git pull 更新源码。';
+      } else if (!res.checksum_url) {
+        hint.textContent = '⚠ 该 Release 缺少 SHA256SUMS.txt / manifest.json 校验文件，已禁用自动升级。';
+      } else {
+        hint.textContent = '安全机制：强制校验 SHA-256，升级前自动备份本机 config.json 与 data/，失败自动回滚。';
+      }
+    } else {
+      head.className = 'upd-headline';
+      head.textContent = `已是最新版本（当前 v${res.current_version}，GitHub 最新 ${res.tag_name}）`;
+    }
+  } else {
+    head.className = 'upd-headline';
+    head.textContent = `当前版本：v${st.current_version}`;
+    meta.textContent = '';
+  }
+
+  const canApply = !busy && !!(res && res.has_update && res.zip_url && res.checksum_url);
+  if (btnApply) btnApply.disabled = !canApply;
+  if (btnSkip) btnSkip.disabled = busy || !(res && res.has_update);
+
+  const showProg = st.applying || st.phase === 'restarting' || st.phase === 'downloaded';
+  pWrap.classList.toggle('hidden', !showProg);
+  pBar.style.width = (st.progress || 0) + '%';
+  msg.textContent = st.message || st.error || '';
+  msg.style.color = st.phase === 'error' ? '#f87171' : (st.phase === 'downloaded' || st.phase === 'restarting' ? '#4ade80' : 'var(--muted)');
+
+  if (st.applying || st.checking) {
+    ensureUpdatePolling();
+  } else if (gUpdatePollTimer) {
+    clearInterval(gUpdatePollTimer);
+    gUpdatePollTimer = null;
+  }
+}
+
+function ensureUpdatePolling() {
+  if (gUpdatePollTimer) return;
+  gUpdatePollTimer = setInterval(fetchUpdateStatus, 700);
+}
+
+async function openUpdateModal() {
+  document.getElementById('updateModal').classList.remove('hidden');
+  const repoInput = document.getElementById('updRepoInput');
+  if (repoInput) delete repoInput.dataset.dirty;
+  await fetchUpdateStatus();
+  if (!gUpdateStatus || (!gUpdateStatus.result && !gUpdateStatus.checking)) {
+    triggerUpdateCheck();
+  }
+}
+
+function closeUpdateModal() {
+  document.getElementById('updateModal').classList.add('hidden');
+  if (gUpdatePollTimer) {
+    clearInterval(gUpdatePollTimer);
+    gUpdatePollTimer = null;
+  }
+}
+
+async function saveUpdatePrefs() {
+  const repo = document.getElementById('updRepoInput').value.trim();
+  const auto_check = document.getElementById('updAutoChk').checked;
+  const r = await fetch('/api/update/prefs', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({github_repo: repo, auto_check})
+  });
+  if (r.ok) {
+    gUpdateStatus = await r.json();
+    renderUpdateUi(gUpdateStatus);
+    loadConfig();
+  }
+}
+
+async function triggerUpdateCheck() {
+  const repo = document.getElementById('updRepoInput').value.trim();
+  document.getElementById('btnUpdCheckNow').disabled = true;
+  document.getElementById('updStatusMsg').textContent = '正在连接 GitHub 检查最新版本...';
+  try {
+    const r = await fetch('/api/update/check', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({github_repo: repo})
+    });
+    gUpdateStatus = await r.json();
+    delete document.getElementById('updRepoInput').dataset.dirty;
+    renderUpdateUi(gUpdateStatus);
+    loadConfig();
+  } catch (e) {
+    document.getElementById('updStatusMsg').textContent = '检查更新请求失败: ' + e;
+    document.getElementById('btnUpdCheckNow').disabled = false;
+  }
+}
+
+function openReleasePage() {
+  const res = gUpdateStatus && gUpdateStatus.result;
+  if (res && res.html_url) {
+    window.open(res.html_url, '_blank', 'noopener');
+    return;
+  }
+  const repo = (document.getElementById('updRepoInput').value || '').trim();
+  if (repo && repo.includes('/')) {
+    window.open(`https://github.com/${repo}/releases`, '_blank', 'noopener');
+  }
+}
+
+async function skipUpdateVersion() {
+  const res = gUpdateStatus && gUpdateStatus.result;
+  if (!res || !res.latest_version) return;
+  const r = await fetch('/api/update/skip', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({version: res.latest_version})
+  });
+  if (r.ok) {
+    gUpdateStatus = await r.json();
+    renderUpdateUi(gUpdateStatus);
+  }
+}
+
+async function applyUpdateNow() {
+  const r = await fetch('/api/update/apply', {method: 'POST'});
+  const d = await r.json();
+  if (!d.ok) {
+    document.getElementById('updStatusMsg').textContent = d.message || '无法启动升级';
+    return;
+  }
+  ensureUpdatePolling();
+  fetchUpdateStatus();
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    const m = document.getElementById('updateModal');
+    if (m && !m.classList.contains('hidden')) closeUpdateModal();
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    const cfgTab = document.getElementById('tab-config');
+    if (cfgTab && !cfgTab.classList.contains('hidden')) {
+      e.preventDefault();
+      saveConfig();
+    }
+  }
+});
+
+document.getElementById('updRepoInput').addEventListener('input', (e) => {
+  e.target.dataset.dirty = '1';
+});
 
 loadConfig();
 loadSavedSelection();
 fetchStatus();
 fetchResults();
+fetchUpdateStatus();
 setInterval(() => { fetchStatus(); fetchResults(); }, 2500);
+setInterval(() => { fetchUpdateStatus(); }, 30000);
 </script>
 </body>
 </html>
 """
 
 
-def create_web_app(store: ConfigStore, engine: ScanEngine) -> web.Application:
+def create_web_app(
+    store: ConfigStore,
+    engine: ScanEngine,
+    *,
+    start_background_update_check: bool = True,
+) -> web.Application:
     app = web.Application()
+    update_mgr = UpdateManager(store, on_before_restart=engine.stop_scan)
+    rendered_html = DASHBOARD_HTML.replace("__APP_VERSION__", APP_VERSION)
 
     async def index(_req: web.Request) -> web.Response:
-        return web.Response(text=DASHBOARD_HTML, content_type="text/html", charset="utf-8")
+        return web.Response(text=rendered_html, content_type="text/html", charset="utf-8")
 
     async def api_status(_req: web.Request) -> web.Response:
         core_cfg = store.config.get("core", {})
@@ -706,6 +981,42 @@ def create_web_app(store: ConfigStore, engine: ScanEngine) -> web.Application:
         # default: base64 for V2rayN / Throne
         return web.Response(text=export_base64_sub(items), content_type="text/plain", charset="utf-8")
 
+    async def api_update_status(_req: web.Request) -> web.Response:
+        return web.json_response(update_mgr.get_status())
+
+    async def api_update_check(req: web.Request) -> web.Response:
+        repo = ""
+        try:
+            body = await req.json()
+            repo = str(body.get("github_repo") or "").strip()
+        except Exception:
+            pass
+        st = await asyncio.to_thread(update_mgr.check_now, repo, True)
+        return web.json_response(st)
+
+    async def api_update_prefs(req: web.Request) -> web.Response:
+        body = await req.json()
+        cfg = store.config.setdefault("update", {})
+        if "github_repo" in body:
+            clean = normalize_repo_slug(str(body.get("github_repo") or ""))
+            if clean:
+                cfg["github_repo"] = clean
+            elif not str(body.get("github_repo") or "").strip():
+                cfg["github_repo"] = DEFAULT_GITHUB_REPO
+        if "auto_check" in body:
+            cfg["auto_check"] = bool(body.get("auto_check"))
+        store.save()
+        return web.json_response(update_mgr.get_status())
+
+    async def api_update_skip(req: web.Request) -> web.Response:
+        body = await req.json()
+        ver = str(body.get("version") or "").strip()
+        return web.json_response(update_mgr.skip_version(ver))
+
+    async def api_update_apply(_req: web.Request) -> web.Response:
+        ok, msg = update_mgr.start_apply_update()
+        return web.json_response({"ok": ok, "message": msg, "status": update_mgr.get_status()})
+
     async def _scheduler_loop(app_ref: web.Application) -> None:
         while True:
             interval = int(store.config.get("server", {}).get("auto_scan_interval_minutes", 0) or 0)
@@ -720,6 +1031,8 @@ def create_web_app(store: ConfigStore, engine: ScanEngine) -> web.Application:
 
     async def _on_startup(app_ref: web.Application) -> None:
         app_ref[scheduler_key] = asyncio.create_task(_scheduler_loop(app_ref))
+        if start_background_update_check:
+            update_mgr.maybe_start_background_check()
 
     async def _on_cleanup(app_ref: web.Application) -> None:
         task: Optional[asyncio.Task] = app_ref.get(scheduler_key)
@@ -741,6 +1054,11 @@ def create_web_app(store: ConfigStore, engine: ScanEngine) -> web.Application:
     app.router.add_get("/api/selected", api_get_selected)
     app.router.add_post("/api/selected", api_save_selected)
     app.router.add_post("/api/export", api_export)
+    app.router.add_get("/api/update/status", api_update_status)
+    app.router.add_post("/api/update/check", api_update_check)
+    app.router.add_post("/api/update/prefs", api_update_prefs)
+    app.router.add_post("/api/update/skip", api_update_skip)
+    app.router.add_post("/api/update/apply", api_update_apply)
     app.router.add_get("/sub/site/{site_name}", sub_handler)
     app.router.add_get("/sub/{group}", sub_handler)
 

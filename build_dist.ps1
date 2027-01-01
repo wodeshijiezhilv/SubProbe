@@ -1,7 +1,7 @@
-# Build standalone (--onedir) SubProbe.exe + zip + manifest.json with SHA256
-# Run in PowerShell: .\build_dist.ps1 -Version "0.2.1"
+﻿# Build standalone (--onedir) SubProbe.exe + zip + SHA256SUMS.txt + manifest.json with SHA256
+# Run in PowerShell: .\build_dist.ps1 -Version "0.2.2"
 param(
-    [string]$Version = "0.2.1"
+    [string]$Version = "0.2.2"
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,11 +13,14 @@ $DistDir  = Join-Path $Root "dist"
 $OutDir   = Join-Path $DistDir "SubProbe"
 $ZipName  = "SubProbe-v$Version-win64.zip"
 $ZipPath  = Join-Path $DistDir $ZipName
+$LatestZipName = "SubProbe-win64.zip"
+$LatestZipPath = Join-Path $DistDir $LatestZipName
 
 Write-Host "==> Cleaning previous build..."
-if (Test-Path $BuildDir) { Remove-Item $BuildDir -Recurse -Force }
-if (Test-Path $OutDir)   { Remove-Item $OutDir -Recurse -Force }
-if (Test-Path $ZipPath)  { Remove-Item $ZipPath -Force }
+if (Test-Path $BuildDir)      { Remove-Item $BuildDir -Recurse -Force }
+if (Test-Path $OutDir)        { Remove-Item $OutDir -Recurse -Force }
+if (Test-Path $ZipPath)       { Remove-Item $ZipPath -Force }
+if (Test-Path $LatestZipPath) { Remove-Item $LatestZipPath -Force }
 
 Write-Host "==> Running PyInstaller (--onedir, fast startup & low AV false-positive)..."
 python -m PyInstaller `
@@ -39,9 +42,14 @@ if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 
 Write-Host "==> Compressing to $ZipPath ..."
 Compress-Archive -Path "$OutDir\*" -DestinationPath $ZipPath -Force
+Copy-Item -LiteralPath $ZipPath -Destination $LatestZipPath -Force
 
 $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $Size = (Get-Item $ZipPath).Length
+
+$SumsPath = Join-Path $DistDir "SHA256SUMS.txt"
+$SumsContent = "$Hash  $ZipName`n$Hash  $LatestZipName`n"
+[System.IO.File]::WriteAllText($SumsPath, $SumsContent, (New-Object System.Text.UTF8Encoding($false)))
 
 $Manifest = [ordered]@{
     schema_version = 1
@@ -69,7 +77,9 @@ $Manifest | ConvertTo-Json -Depth 6 | Set-Content -Path $ManifestPath -Encoding 
 
 Write-Host ""
 Write-Host "Build completed!"
-Write-Host "  Zip      : $ZipPath"
-Write-Host "  Size     : $([math]::Round($Size / 1MB, 2)) MB"
-Write-Host "  SHA256   : $Hash"
-Write-Host "  Manifest : $ManifestPath"
+Write-Host "  Zip       : $ZipPath"
+Write-Host "  LatestZip : $LatestZipPath"
+Write-Host "  Size      : $([math]::Round($Size / 1MB, 2)) MB"
+Write-Host "  SHA256    : $Hash"
+Write-Host "  SHA256SUMS: $SumsPath"
+Write-Host "  Manifest  : $ManifestPath"

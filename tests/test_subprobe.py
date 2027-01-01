@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
+from unittest import mock
 
 from aiohttp.test_utils import AioHTTPTestCase
 
@@ -25,6 +28,16 @@ from src.parsers import (
 from src.pipeline import ScanEngine, compute_node_score, format_display_name
 from src.purity import PurityCache, compute_purity_grade
 from src.site_probes import classify_site_response
+from src.updater import (
+    UpdateCheckResult,
+    download_and_verify_update,
+    is_newer_version,
+    normalize_repo_slug,
+    parse_comparable_version,
+    parse_expected_sha256,
+    safe_extract_zip,
+    select_release_assets,
+)
 from src.web_server import create_web_app
 
 
@@ -230,7 +243,7 @@ class TestWebServerAndSubscriptions(AioHTTPTestCase):
         r2.display_name = format_display_name(r2, self.store.config["rename"], self.store.get_site_rules())
 
         self.engine.results = [r1, r2]
-        return create_web_app(self.store, self.engine)
+        return create_web_app(self.store, self.engine, start_background_update_check=False)
 
     async def tearDownAsync(self):
         await super().tearDownAsync()
@@ -282,6 +295,147 @@ class TestWebServerAndSubscriptions(AioHTTPTestCase):
         exp_csv = await (await self.client.post("/api/export", json={"ids": [r1_id], "format": "csv"})).text()
         self.assertIn("纯净度等级", exp_csv)
         self.assertIn("A·优质ISP", exp_csv)
+
+        # Verify top save button placement & GitHub update UI/APIs
+        self.assertIn('id="configTopActions"', text)
+        self.assertIn('id="btnSaveConfig"', text)
+        self.assertIn('id="btnCheckUpdate"', text)
+        self.assertIn('id="updateModal"', text)
+        # Save button should appear before tab-nodes (in top .tabs bar), not at bottom of tab-config
+        self.assertLess(text.index('id="btnSaveConfig"'), text.index('id="tab-nodes"'))
+
+        upd_st = await (await self.client.get("/api/update/status")).json()
+        self.assertEqual(upd_st["github_repo"], "wodeshijiezhilv/SubProbe")
+        self.assertFalse(upd_st["notify_update"])
+
+        prefs_resp = await (
+            await self.client.post(
+                "/api/update/prefs",
+                json={"github_repo": "https://github.com/wodeshijiezhilv/SubProbe.git", "auto_check": False},
+            )
+        ).json()
+        self.assertEqual(prefs_resp["github_repo"], "wodeshijiezhilv/SubProbe")
+        self.assertFalse(prefs_resp["auto_check"])
+
+        fake_release = UpdateCheckResult(
+            has_update=True,
+            current_version="0.2.1",
+            latest_version="0.3.0",
+            tag_name="v0.3.0",
+            release_name="SubProbe v0.3.0",
+            release_notes="- 新增 GitHub 检查更新",
+            html_url="https://github.com/wodeshijiezhilv/SubProbe/releases/tag/v0.3.0",
+            repo_slug="wodeshijiezhilv/SubProbe",
+            used_source="GitHub 直连",
+            zip_url="https://github.com/wodeshijiezhilv/SubProbe/releases/download/v0.3.0/SubProbe-v0.3.0-win64.zip",
+            zip_name="SubProbe-v0.3.0-win64.zip",
+            zip_size=12345678,
+            checksum_url="https://github.com/wodeshijiezhilv/SubProbe/releases/download/v0.3.0/SHA256SUMS.txt",
+            checksum_name="SHA256SUMS.txt",
+        )
+        with mock.patch("src.updater.check_latest_release", return_value=fake_release):
+            chk_resp = await (
+                await self.client.post("/api/update/check", json={"github_repo": "wodeshijiezhilv/SubProbe"})
+            ).json()
+            self.assertTrue(chk_resp["notify_update"])
+            self.assertEqual(chk_resp["result"]["latest_version"], "0.3.0")
+
+        skip_resp = await (await self.client.post("/api/update/skip", json={"version": "v0.3.0"})).json()
+        self.assertEqual(skip_resp["skipped_version"], "0.3.0")
+        self.assertFalse(skip_resp["notify_update"])
+
+
+class TestGitHubUpdater(unittest.TestCase):
+    def test_repo_and_version_helpers(self):
+        self.assertEqual(normalize_repo_slug("wodeshijiezhilv/SubProbe"), "wodeshijiezhilv/SubProbe")
+        self.assertEqual(
+            normalize_repo_slug("https://github.com/wodeshijiezhilv/SubProbe.git"),
+            "wodeshijiezhilv/SubProbe",
+        )
+        self.assertEqual(normalize_repo_slug("OWNER/SubProbe"), "")
+        self.assertEqual(parse_comparable_version("v0.2.1"), (0, 2, 1, 0))
+        self.assertTrue(is_newer_version("v0.3.0", "0.2.1"))
+        self.assertFalse(is_newer_version("v0.2.1", "0.2.1"))
+        self.assertFalse(is_newer_version("0.2.0", "0.2.1"))
+
+    def test_select_release_assets_and_checksum_parsing(self):
+        assets = [
+            {"name": "SubProbe-sidecar-win64.zip", "browser_download_url": "https://example/sidecar.zip"},
+            {"name": "SubProbe-win64.zip", "browser_download_url": "https://example/generic.zip"},
+            {"name": "SubProbe-v0.3.0-win64.zip", "browser_download_url": "https://example/v030.zip"},
+            {"name": "manifest.json", "browser_download_url": "https://example/manifest.json"},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://example/SHA256SUMS.txt"},
+        ]
+        sel = select_release_assets(assets)
+        self.assertEqual(sel.zip_asset["name"], "SubProbe-v0.3.0-win64.zip")
+        self.assertEqual(sel.checksum_asset["name"], "SHA256SUMS.txt")
+
+        digest = "a" * 64
+        sums_txt = f"\ufeff{digest}  *SubProbe-v0.3.0-win64.zip\r\n"
+        self.assertEqual(parse_expected_sha256(sums_txt, "SubProbe-v0.3.0-win64.zip", "SHA256SUMS.txt"), digest)
+
+        manifest_txt = json.dumps(
+            {
+                "packages": [
+                    {
+                        "id": "subprobe",
+                        "filename": "SubProbe-v0.3.0-win64.zip",
+                        "sha256": digest,
+                        "urls": ["https://github.com/wodeshijiezhilv/SubProbe/releases/latest/download/SubProbe-win64.zip"],
+                    }
+                ]
+            }
+        )
+        self.assertEqual(parse_expected_sha256(manifest_txt, "SubProbe-v0.3.0-win64.zip", "manifest.json"), digest)
+        self.assertEqual(parse_expected_sha256(manifest_txt, "SubProbe-win64.zip", "manifest.json"), digest)
+
+    def test_safe_extract_zip_and_fail_closed_sha256(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            good_zip = td_path / "good.zip"
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr("SubProbe/SubProbe.exe", b"MZ-fake")
+                zf.writestr("SubProbe/readme.txt", b"ok")
+            extracted = safe_extract_zip(good_zip, td_path / "stage_ok", required_file="SubProbe.exe")
+            self.assertTrue((extracted / "SubProbe.exe").is_file())
+
+            evil_zip = td_path / "evil.zip"
+            with zipfile.ZipFile(evil_zip, "w") as zf:
+                zf.writestr("../escape.txt", b"bad")
+            with self.assertRaises(RuntimeError):
+                safe_extract_zip(evil_zip, td_path / "stage_evil", required_file="SubProbe.exe")
+
+            payload = b"subprobe-zip-bytes"
+            good_sha = hashlib.sha256(payload).hexdigest()
+            upd = UpdateCheckResult(
+                has_update=True,
+                current_version="0.2.1",
+                latest_version="0.3.0",
+                tag_name="v0.3.0",
+                release_name="v0.3.0",
+                release_notes="",
+                html_url="https://github.com/wodeshijiezhilv/SubProbe/releases/tag/v0.3.0",
+                repo_slug="wodeshijiezhilv/SubProbe",
+                zip_url="https://github.com/wodeshijiezhilv/SubProbe/releases/download/v0.3.0/SubProbe-v0.3.0-win64.zip",
+                zip_name="SubProbe-v0.3.0-win64.zip",
+                checksum_url="https://github.com/wodeshijiezhilv/SubProbe/releases/download/v0.3.0/SHA256SUMS.txt",
+                checksum_name="SHA256SUMS.txt",
+            )
+
+            def fake_dl(url, dest_path, **kwargs):
+                dest_path.write_bytes(payload)
+                return "GitHub 直连"
+
+            with mock.patch("src.updater.http_get_bytes", return_value=(f"{good_sha}  SubProbe-v0.3.0-win64.zip\n".encode(), "GitHub 直连")):
+                with mock.patch("src.updater.http_download_file", side_effect=fake_dl):
+                    out = download_and_verify_update(upd, td_path / "work_ok")
+                    self.assertTrue(out.is_file())
+
+            bad_sha = "b" * 64
+            with mock.patch("src.updater.http_get_bytes", return_value=(f"{bad_sha}  SubProbe-v0.3.0-win64.zip\n".encode(), "GitHub 直连")):
+                with mock.patch("src.updater.http_download_file", side_effect=fake_dl):
+                    with self.assertRaises(RuntimeError):
+                        download_and_verify_update(upd, td_path / "work_bad")
 
 
 if __name__ == "__main__":
