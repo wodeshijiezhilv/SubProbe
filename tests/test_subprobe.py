@@ -344,6 +344,113 @@ class TestWebServerAndSubscriptions(AioHTTPTestCase):
         self.assertEqual(skip_resp["skipped_version"], "0.3.0")
         self.assertFalse(skip_resp["notify_update"])
 
+        # Verify paste-to-probe UI and /api/scan-nodes endpoint
+        self.assertIn('id="pasteNodesInput"', text)
+        self.assertIn('id="btnPasteClip"', text)
+        self.assertIn('id="btnPasteScanFast"', text)
+        self.assertIn('id="pasteResultBox"', text)
+
+        bad_scan = await self.client.post("/api/scan-nodes", json={"text": "not-a-node-link"})
+        self.assertEqual(bad_scan.status, 400)
+        bad_json = await bad_scan.json()
+        self.assertFalse(bad_json["ok"])
+
+        # Mock run_scan so we verify parsing, exclude_keywords bypass, and merge behavior offline
+        captured: dict = {}
+
+        async def fake_run_scan(skip_speedtest=False, custom_nodes=None, merge_with_existing=False):
+            captured["skip_speedtest"] = skip_speedtest
+            captured["custom_nodes"] = custom_nodes
+            captured["merge_with_existing"] = merge_with_existing
+            # Simulate merging the pasted node into existing 2 results
+            if custom_nodes:
+                self.engine.state["last_custom_ids"] = [n.id for n in custom_nodes]
+                extra = [
+                    NodeProbeResult(
+                        node=n,
+                        alive=True,
+                        latency_ms=42,
+                        purity=PurityInfo(ip="9.9.9.9", country_code="US", grade="S", grade_label="S·原生住宅"),
+                        score=95.0,
+                        display_name=f"[US·S] {n.name}",
+                    )
+                    for n in custom_nodes
+                ]
+                if merge_with_existing:
+                    merged = {r.node.id: r for r in self.engine.results}
+                    for item in extra:
+                        merged[item.node.id] = item
+                    self.engine.results = list(merged.values())
+                else:
+                    self.engine.results = extra
+            return self.engine.results
+
+        # Include a node whose name contains "官网" to ensure manually pasted nodes aren't filtered out
+        manual_info_like = "trojan://pass123@manual.example.com:443?sni=manual.example.com#官网备用节点"
+        with mock.patch.object(self.engine, "run_scan", side_effect=fake_run_scan):
+            ok_scan = await self.client.post(
+                "/api/scan-nodes",
+                json={"text": f"{SAMPLE_VLESS_REALITY}\n{manual_info_like}", "skip_speedtest": True, "merge": True},
+            )
+            self.assertEqual(ok_scan.status, 200)
+            ok_json = await ok_scan.json()
+            self.assertTrue(ok_json["ok"])
+            self.assertEqual(ok_json["count"], 2)
+            self.assertEqual(len(ok_json["node_ids"]), 2)
+            # Let the background task finish
+            if self.engine._task:
+                await self.engine._task
+
+        self.assertTrue(captured["skip_speedtest"])
+        self.assertTrue(captured["merge_with_existing"])
+        self.assertEqual(len(captured["custom_nodes"]), 2)
+        # Existing 2 results + 2 newly pasted nodes = 4 results preserved via merge
+        self.assertEqual(len(self.engine.results), 4)
+
+    async def test_custom_scan_merge_and_replace_engine(self):
+        pasted = parse_subscription_content(SAMPLE_VLESS_REALITY, source_sub="手动粘贴")
+
+        class _FakeRunner:
+            core_used = "sing-box"
+
+            def __init__(self, nodes, **_kw):
+                self._nodes = nodes
+
+            async def __aenter__(self):
+                return {n.id: "socks5://127.0.0.1:29999" for n in self._nodes}
+
+            async def __aexit__(self, *args):
+                return False
+
+        fake_purity = PurityInfo(ip="8.8.4.4", country_code="US", grade="S", grade_label="S·原生住宅")
+        fake_sites = {"Claude": SiteResult("Claude", "Cla", "ok", 200, 90)}
+
+        with (
+            mock.patch("src.pipeline.CoreBatchRunner", _FakeRunner),
+            mock.patch("src.pipeline.probe_connectivity", return_value=(True, 55, "")),
+            mock.patch("src.pipeline.fetch_egress_ip", return_value=("8.8.4.4", "US")),
+            mock.patch("src.pipeline.query_ip_purity", return_value=fake_purity),
+            mock.patch("src.pipeline.probe_sites_for_node", return_value=fake_sites),
+        ):
+            # Merge into existing 2 seeded results -> 3 total, last_custom_ids records pasted id
+            res_merged = await self.engine.run_scan(
+                skip_speedtest=True,
+                custom_nodes=pasted,
+                merge_with_existing=True,
+            )
+            self.assertEqual(len(res_merged), 3)
+            self.assertEqual(self.engine.state["last_custom_ids"], [pasted[0].id])
+
+            # Replace mode -> only the 1 pasted node remains
+            res_replaced = await self.engine.run_scan(
+                skip_speedtest=True,
+                custom_nodes=pasted,
+                merge_with_existing=False,
+            )
+            self.assertEqual(len(res_replaced), 1)
+            self.assertEqual(res_replaced[0].node.id, pasted[0].id)
+            self.assertEqual(res_replaced[0].purity.grade, "S")
+
 
 class TestGitHubUpdater(unittest.TestCase):
     def test_repo_and_version_helpers(self):

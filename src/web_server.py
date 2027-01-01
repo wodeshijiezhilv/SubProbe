@@ -102,6 +102,47 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <!-- TAB 1 -->
   <div id="tab-nodes">
     <div class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+        <strong>⚡ 粘贴节点即时检测（免订阅 · 直接从 V2rayN Ctrl+C 复制粘贴单条或多条节点）</strong>
+        <span id="pasteHintBadge" class="badge b-B">支持 VMess / VLESS / Trojan / SS / Hy2 / TUIC / Base64 / Clash</span>
+      </div>
+      <textarea id="pasteNodesInput" rows="3" style="width:100%; resize:vertical; font-family:Consolas, monospace; font-size:12px;" placeholder="直接 Ctrl+V 粘贴从 V2rayN 复制的 1 条或多条节点链接（每行一条），或直接点击下方「剪贴板粘贴并快测」；支持 Ctrl+Enter 立即检测..."></textarea>
+      <div class="row" style="margin-top:8px;">
+        <button id="btnPasteClip" class="success" onclick="pasteFromClipboardAndScan(true)">📋 剪贴板粘贴并快测</button>
+        <button id="btnPasteScanFast" onclick="startCustomNodeScan(true)">⚡ 快速检测(跳过测速)</button>
+        <button id="btnPasteScanFull" class="secondary" onclick="startCustomNodeScan(false)">▶ 全量检测(含测速)</button>
+        <button class="secondary" onclick="clearPasteBox()">清空</button>
+        <label class="muted" style="margin-left:4px;"><input type="checkbox" id="pasteMerge" checked /> 保留下方原有节点列表</label>
+        <span id="pasteMsg" class="muted" style="margin-left:auto;"></span>
+      </div>
+      <div id="pasteResultBox" class="hidden" style="margin-top:10px; padding:10px; background:#0f172a; border:1px solid #0284c7; border-radius:8px;">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <strong style="font-size:13px; color:#38bdf8;" id="pasteResultTitle">本次粘贴节点检测结果</strong>
+          <div class="row">
+            <button class="success" style="padding:4px 10px; font-size:12px;" onclick="copyCustomResults(this)">📋 复制打标节点</button>
+            <button class="secondary" style="padding:4px 10px; font-size:12px;" onclick="hidePasteResults()">收起</button>
+          </div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>节点</th>
+                <th>延迟</th>
+                <th>带宽</th>
+                <th>出口 IP & 地区</th>
+                <th>纯净度</th>
+                <th>站点解锁</th>
+                <th>综合分</th>
+              </tr>
+            </thead>
+            <tbody id="pasteResultTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
       <div class="row" style="justify-content:space-between;">
         <div id="progressText" class="muted">等待扫描...</div>
         <div id="summaryStats" class="muted"></div>
@@ -264,6 +305,8 @@ let gResults = [];
 let gFilteredRows = [];
 let gConfig = null;
 let gSelectedIds = new Set();
+let gLastCustomIds = [];
+let gHidePasteResults = false;
 let gUpdateStatus = null;
 let gUpdatePollTimer = null;
 const PURITY_ORD = {S:5, A:4, B:3, C:2, D:1, U:0};
@@ -288,7 +331,19 @@ async function fetchStatus() {
     document.getElementById('btnScanFast').disabled = st.running;
     const btnRt = document.getElementById('btnRetestSpeed');
     if (btnRt) btnRt.disabled = st.running;
+    ['btnPasteClip', 'btnPasteScanFast', 'btnPasteScanFull'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.disabled = st.running;
+    });
     document.getElementById('btnStop').classList.toggle('hidden', !st.running);
+    if (Array.isArray(st.last_custom_ids)) {
+      gLastCustomIds = st.last_custom_ids;
+      renderPasteResults();
+      const pMsg = document.getElementById('pasteMsg');
+      if (pMsg && gLastCustomIds.length && !st.running && pMsg.textContent.includes('正在')) {
+        pMsg.textContent = `✅ 检测完成（本次存活 ${st.alive_nodes}/${st.total_nodes}）`;
+      }
+    }
 
     const pct = st.total_nodes > 0 ? Math.round((st.scanned_nodes / st.total_nodes) * 100) : 0;
     document.getElementById('progressBar').style.width = (st.running ? Math.max(5, pct) : (st.total_nodes ? 100 : 0)) + '%';
@@ -307,7 +362,132 @@ async function fetchResults() {
     const d = await r.json();
     gResults = d.results || [];
     renderTable();
+    renderPasteResults();
   } catch (e) {}
+}
+
+function renderSiteBadgesHtml(r) {
+  return Object.values(r.sites || {}).map(s => {
+    let cls = 'site-err', icon = '✗';
+    if (s.status === 'ok') { cls = 'site-ok'; icon = '✓'; }
+    else if (s.status === 'cf_challenge') { cls = 'site-cf'; icon = '⚠CF'; }
+    else if (s.status === 'geo_blocked') { cls = 'site-geo'; icon = '✗区'; }
+    return `<span class="${cls}" title="${escapeHtml(s.site_name)}: ${escapeHtml(s.detail)}" style="margin-right:8px;">${escapeHtml(s.short_tag)}${icon}</span>`;
+  }).join('') || (r.error ? `<span class="muted">${escapeHtml(r.error)}</span>` : '-');
+}
+
+function renderSpeedHtml(r) {
+  return r.speed_mbps > 0
+    ? `<strong>${r.speed_mbps} Mbps</strong> <span class="muted">(${escapeHtml(r.speed_source)})</span>`
+    : (r.speed_error ? `<span style="color:#fbbf24;" title="${escapeHtml(r.speed_error)}">测速失败</span>` : '<span class="muted">未测速</span>');
+}
+
+function renderPasteResults() {
+  const box = document.getElementById('pasteResultBox');
+  const tbody = document.getElementById('pasteResultTbody');
+  if (!box || !tbody) return;
+  if (gHidePasteResults || !gLastCustomIds.length) {
+    box.classList.add('hidden');
+    return;
+  }
+  const idSet = new Set(gLastCustomIds);
+  const rows = gResults.filter(r => idSet.has(r.node.id));
+  if (!rows.length) {
+    box.classList.add('hidden');
+    return;
+  }
+  const aliveCnt = rows.filter(r => r.alive).length;
+  document.getElementById('pasteResultTitle').textContent = `本次粘贴节点检测结果（存活 ${aliveCnt}/${rows.length}）`;
+  tbody.innerHTML = rows.map(r => {
+    const p = r.purity || {};
+    return `<tr>
+      <td><div style="font-weight:600;">${escapeHtml(r.node.name)}</div><div class="muted">${r.node.protocol.toUpperCase()} · ${escapeHtml(r.node.server)}:${r.node.port}</div></td>
+      <td>${r.alive ? r.latency_ms + ' ms' : '<span style="color:#f87171;">超时</span>'}</td>
+      <td>${renderSpeedHtml(r)}</td>
+      <td><div>${escapeHtml(p.ip || '-')}</div><div class="muted">${escapeHtml(p.country_code || '')} ${escapeHtml(p.org || '')}</div></td>
+      <td><span class="badge b-${p.grade || 'U'}">${escapeHtml(p.grade_label || 'U·未知')}</span></td>
+      <td>${renderSiteBadgesHtml(r)}</td>
+      <td><strong>${r.score}</strong></td>
+    </tr>`;
+  }).join('');
+  box.classList.remove('hidden');
+}
+
+function hidePasteResults() {
+  gHidePasteResults = true;
+  document.getElementById('pasteResultBox').classList.add('hidden');
+}
+
+function clearPasteBox() {
+  document.getElementById('pasteNodesInput').value = '';
+  document.getElementById('pasteMsg').textContent = '';
+}
+
+async function pasteFromClipboardAndScan(skipSpeed) {
+  const msg = document.getElementById('pasteMsg');
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      msg.textContent = '⚠ 浏览器不支持自动读取剪贴板，请直接 Ctrl+V 粘贴到输入框';
+      document.getElementById('pasteNodesInput').focus();
+      return;
+    }
+    const text = (await navigator.clipboard.readText() || '').trim();
+    if (!text) {
+      msg.textContent = '⚠ 剪贴板为空，请先在 V2rayN 中选中节点按 Ctrl+C 复制';
+      return;
+    }
+    document.getElementById('pasteNodesInput').value = text;
+    await startCustomNodeScan(skipSpeed);
+  } catch (e) {
+    msg.textContent = '⚠ 未授予剪贴板读取权限，请直接 Ctrl+V 粘贴到上方输入框';
+    document.getElementById('pasteNodesInput').focus();
+  }
+}
+
+async function startCustomNodeScan(skipSpeed) {
+  const input = document.getElementById('pasteNodesInput');
+  const msg = document.getElementById('pasteMsg');
+  const text = (input.value || '').trim();
+  if (!text) {
+    msg.textContent = '⚠ 请先粘贴至少 1 条节点链接';
+    input.focus();
+    return;
+  }
+  const merge = document.getElementById('pasteMerge').checked;
+  msg.textContent = '正在解析并启动检测...';
+  try {
+    const r = await fetch('/api/scan-nodes', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text, skip_speedtest: skipSpeed, merge})
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      msg.textContent = '❌ ' + (d.error || '启动检测失败');
+      return;
+    }
+    gHidePasteResults = false;
+    gLastCustomIds = d.node_ids || [];
+    msg.textContent = `✅ 已识别 ${d.count} 个节点，正在${skipSpeed ? '快速检测' : '全量检测'}...`;
+    fetchStatus();
+  } catch (e) {
+    msg.textContent = '❌ 请求失败: ' + e;
+  }
+}
+
+async function copyCustomResults(btn) {
+  if (!gLastCustomIds.length) return;
+  const r = await fetch('/api/export', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ids: gLastCustomIds, format: 'plain'})
+  });
+  const text = await r.text();
+  if (!text.trim()) { alert('暂无可复制的节点链接'); return; }
+  await navigator.clipboard.writeText(text);
+  const old = btn.textContent;
+  btn.textContent = '✅ 已复制';
+  setTimeout(() => btn.textContent = old, 1600);
 }
 
 async function startScan(skipSpeed) {
@@ -802,8 +982,15 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-document.getElementById('updRepoInput').addEventListener('input', (e) => {
+  document.getElementById('updRepoInput').addEventListener('input', (e) => {
   e.target.dataset.dirty = '1';
+});
+
+document.getElementById('pasteNodesInput').addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    startCustomNodeScan(true);
+  }
 });
 
 loadConfig();
@@ -863,6 +1050,43 @@ def create_web_app(
             pass
         started = engine.start_scan_background(skip_speedtest=skip_speed)
         return web.json_response({"started": started, "running": engine.is_running()})
+
+    async def api_scan_nodes(req: web.Request) -> web.Response:
+        try:
+            body = await req.json()
+        except Exception:
+            return web.json_response({"ok": False, "started": False, "error": "请求体必须为 JSON"}, status=400)
+        raw_text = str(body.get("text") or "")
+        skip_speed = bool(body.get("skip_speedtest", False))
+        merge = bool(body.get("merge", True))
+
+        if engine.is_running():
+            return web.json_response(
+                {"ok": False, "started": False, "running": True, "error": "当前已有扫描任务正在运行，请等待完成或先点击停止。"},
+                status=409,
+            )
+
+        started, nodes, err = engine.start_custom_scan_background(
+            raw_text,
+            skip_speedtest=skip_speed,
+            merge_with_existing=merge,
+        )
+        if not started:
+            return web.json_response({"ok": False, "started": False, "running": engine.is_running(), "error": err}, status=400)
+
+        return web.json_response(
+            {
+                "ok": True,
+                "started": True,
+                "running": engine.is_running(),
+                "count": len(nodes),
+                "node_ids": [n.id for n in nodes],
+                "nodes": [
+                    {"id": n.id, "name": n.name, "protocol": n.protocol, "server": n.server, "port": n.port}
+                    for n in nodes
+                ],
+            }
+        )
 
     async def api_stop(_req: web.Request) -> web.Response:
         engine.stop_scan()
@@ -1047,6 +1271,7 @@ def create_web_app(
     app.router.add_get("/api/status", api_status)
     app.router.add_get("/api/results", api_results)
     app.router.add_post("/api/scan", api_scan)
+    app.router.add_post("/api/scan-nodes", api_scan_nodes)
     app.router.add_post("/api/retest-speed", api_retest_speed)
     app.router.add_post("/api/stop", api_stop)
     app.router.add_get("/api/config", api_get_config)

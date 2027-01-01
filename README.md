@@ -4,6 +4,7 @@
 
 ## 核心能力
 - **零外部插件依赖**：首次运行自动生成独立的 `config.json`，自带主流 AI 站点探针（ChatGPT、OpenAI-API、Claude、Gemini、Grok、Muse、GitHub），并可在 Web 面板随时增删自定义站点。
+- **免订阅单节点 / 剪贴板即时检测**：无需配置订阅源，直接从 V2rayN `Ctrl+C` 复制 1 条或多条节点链接（支持 VMess / VLESS / Trojan / SS / Hysteria2 / TUIC / Base64 / Clash YAML），点击「剪贴板粘贴并快测」或粘贴后按 `Ctrl+Enter` 即可秒级检测延迟、出口 IP 纯净度、AI 解锁与可选测速，并可合并到现有节点列表或一键复制打标节点。
 - **单核多端口分批扫描**：针对 100+ 节点默认每批 25 个，只拉起 **1 个**临时 `sing-box.exe`（兼容 `1.12+/1.14+` 新语法）或 `xray.exe` 进程，且自带坏节点自动隔离校验。
 - **IP 出口多源获取 + 去重 + 24h SQLite 缓存 + `S/A/B/C/D` 纯净度分级**：
   - `S·原生住宅` / `A·优质ISP` / `B·干净机房` / `C·普通机房` / `D·高危脏IP`
@@ -29,14 +30,14 @@ python subprobe.py scan
 
 ## 打包为独立分发包（供右键工具箱资源下载中心使用）
 ```powershell
-.\build_dist.ps1 -Version "0.2.2"
+.\build_dist.ps1 -Version "0.2.3"
 ```
-输出位于 `dist\SubProbe-v0.2.2-win64.zip`、`dist\SubProbe-win64.zip`、`dist\SHA256SUMS.txt` 与 `dist\manifest.json`。
+输出位于 `dist\SubProbe-v0.2.3-win64.zip`、`dist\SubProbe-win64.zip`、`dist\SHA256SUMS.txt` 与 `dist\manifest.json`。
 
 ## 下载（Windows 免 Python 环境）
 
 - 最新版直链（推荐，工具箱/脚本引用请用这个）：https://github.com/wodeshijiezhilv/SubProbe/releases/latest/download/SubProbe-win64.zip
-- 指定版本 v0.2.2：https://github.com/wodeshijiezhilv/SubProbe/releases/download/v0.2.2/SubProbe-v0.2.2-win64.zip
+- 指定版本 v0.2.3：https://github.com/wodeshijiezhilv/SubProbe/releases/download/v0.2.3/SubProbe-v0.2.3-win64.zip
 - 全部版本：https://github.com/wodeshijiezhilv/SubProbe/releases
 
 解压后运行 `SubProbe.exe serve --open`，浏览器会自动打开本地面板（默认 http://127.0.0.1:18080/ ）。

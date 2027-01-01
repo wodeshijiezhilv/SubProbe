@@ -124,6 +124,7 @@ class ScanEngine:
             "started_at": 0.0,
             "finished_at": 0.0,
             "last_error": "",
+            "last_custom_ids": [],
             "logs": [],
         }
         self._load_cached_results()
@@ -285,6 +286,32 @@ class ScanEngine:
         self._task = asyncio.create_task(self.run_scan(skip_speedtest=skip_speedtest))
         return True
 
+    def start_custom_scan_background(
+        self,
+        raw_text: str,
+        skip_speedtest: bool = False,
+        merge_with_existing: bool = True,
+    ) -> Tuple[bool, List[Node], str]:
+        """Parse pasted V2rayN/URI/Base64/Clash nodes and scan them immediately without subscriptions."""
+        if self.is_running():
+            return False, [], "当前已有扫描任务正在运行，请等待完成或先点击停止。"
+        nodes = parse_subscription_content(raw_text or "", source_sub="手动粘贴", exclude_keywords=[])
+        if not nodes:
+            return (
+                False,
+                [],
+                "未识别到有效节点链接（支持 vmess / vless / trojan / ss / hysteria2 / tuic / Base64 / Clash YAML）。",
+            )
+        self._stop_event.clear()
+        self._task = asyncio.create_task(
+            self.run_scan(
+                skip_speedtest=skip_speedtest,
+                custom_nodes=nodes,
+                merge_with_existing=merge_with_existing,
+            )
+        )
+        return True, nodes, ""
+
     def start_speed_retest_background(self, node_ids: Optional[List[str]] = None) -> bool:
         if self.is_running():
             return False
@@ -386,7 +413,12 @@ class ScanEngine:
             self.state["running"] = False
             self.state["phase"] = "idle"
 
-    async def run_scan(self, skip_speedtest: bool = False) -> List[NodeProbeResult]:
+    async def run_scan(
+        self,
+        skip_speedtest: bool = False,
+        custom_nodes: Optional[List[Node]] = None,
+        merge_with_existing: bool = False,
+    ) -> List[NodeProbeResult]:
         cfg = self.store.config
         scan_cfg = cfg.get("scan", {})
         core_cfg = cfg.get("core", {})
@@ -394,29 +426,48 @@ class ScanEngine:
         site_rules = self.store.get_site_rules()
         speed_sources = cfg.get("speed_sources", [])
 
+        is_custom = custom_nodes is not None
+        preserved_results: List[NodeProbeResult] = list(self.results) if (is_custom and merge_with_existing) else []
+
         self.state.update(
             {
                 "running": True,
-                "phase": "fetching",
+                "phase": "custom_init" if is_custom else "fetching",
                 "batch_index": 0,
                 "batch_total": 0,
                 "total_nodes": 0,
                 "scanned_nodes": 0,
                 "alive_nodes": 0,
                 "last_error": "",
+                "last_custom_ids": [n.id for n in custom_nodes] if is_custom else [],
                 "started_at": time.time(),
                 "finished_at": 0.0,
             }
         )
         self.state["logs"].clear()
-        self._log("开始节点清洗任务...")
+        self._log("开始手动粘贴节点即时检测..." if is_custom else "开始节点清洗任务...")
 
         try:
-            nodes = await self.fetch_all_nodes()
+            if is_custom:
+                nodes = list(custom_nodes or [])
+            else:
+                nodes = await self.fetch_all_nodes()
             if not nodes:
-                self._log("未获取到任何节点，请先在配置中添加有效订阅链接。")
-                self.state["last_error"] = "未获取到任何节点"
+                msg = "未解析到任何有效节点链接。" if is_custom else "未获取到任何节点，请先在配置中添加有效订阅链接。"
+                self._log(msg)
+                self.state["last_error"] = msg
                 return self.results
+
+            def _combine_results(new_items: List[NodeProbeResult]) -> List[NodeProbeResult]:
+                if not preserved_results:
+                    combined = list(new_items)
+                else:
+                    merged_map: Dict[str, NodeProbeResult] = {r.node.id: r for r in preserved_results}
+                    for r in new_items:
+                        merged_map[r.node.id] = r
+                    combined = list(merged_map.values())
+                combined.sort(key=lambda r: (not r.alive, -r.score, r.latency_ms))
+                return combined
 
             batch_size = max(5, min(50, int(scan_cfg.get("batch_size", 25))))
             batches = [nodes[i : i + batch_size] for i in range(0, len(nodes), batch_size)]
@@ -598,12 +649,12 @@ class ScanEngine:
                 self.state["scanned_nodes"] = len(all_results)
                 self.state["alive_nodes"] = sum(1 for x in all_results if x.alive)
                 # Update live results after each batch so UI & /sub see progress incrementally
-                self.results = sorted(all_results, key=lambda r: (not r.alive, -r.score, r.latency_ms))
+                self.results = _combine_results(all_results)
 
             self.state["finished_at"] = time.time()
             self._save_results()
             self._log(
-                f"扫描完成！存活 {self.state['alive_nodes']}/{self.state['total_nodes']} 个节点，本地订阅已刷新。"
+                f"{'即时检测' if is_custom else '扫描'}完成！本次存活 {self.state['alive_nodes']}/{self.state['total_nodes']} 个节点，列表与本地订阅已刷新。"
             )
             return self.results
         finally:

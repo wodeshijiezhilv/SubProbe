@@ -1,7 +1,7 @@
 ﻿# Build standalone (--onedir) SubProbe.exe + zip + SHA256SUMS.txt + manifest.json with SHA256
-# Run in PowerShell: .\build_dist.ps1 -Version "0.2.2"
+# Run in PowerShell: .\build_dist.ps1 -Version "0.2.3"
 param(
-    [string]$Version = "0.2.2"
+    [string]$Version = "0.2.3"
 )
 
 $ErrorActionPreference = "Stop"
